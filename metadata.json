@@ -1,0 +1,6 @@
+{
+  "name": "Oaktown Ops — Command Deck",
+  "description": "Night-shift property operations command deck built on Oaktown Ops foundations with interruption-safe focus, reviewed SOD/EOD workflows, and versioned SOP guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
