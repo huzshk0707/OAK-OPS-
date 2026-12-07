@@ -1,0 +1,81 @@
+name: Deploy V2 staging preview to GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oaktown-v2-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      VITE_SUPABASE_STAGING_URL: ${{ vars.VITE_SUPABASE_STAGING_URL }}
+      VITE_SUPABASE_STAGING_ANON_KEY: ${{ vars.VITE_SUPABASE_STAGING_ANON_KEY }}
+      VITE_SUPABASE_LIVE_ENABLED: 'false'
+      VITE_SUPABASE_LIVE_URL: ''
+      VITE_SUPABASE_LIVE_ANON_KEY: ''
+      OAKTOWN_BRAIN_SYNC_ACTIVE: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate staging-only public configuration
+        run: |
+          node --input-type=module <<'NODE'
+          const url = process.env.VITE_SUPABASE_STAGING_URL;
+          const key = process.env.VITE_SUPABASE_STAGING_ANON_KEY || '';
+          if (url?.replace(/\/$/, '') !== 'https://plfzlbuoqqxfckslfrev.supabase.co') throw new Error('Expected the dedicated Oaktown staging project URL.');
+          let allowed = /^sb_publishable_[A-Za-z0-9_-]+$/.test(key);
+          if (!allowed) {
+            try {
+              const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
+              allowed = payload.role === 'anon' && payload.ref === 'plfzlbuoqqxfckslfrev';
+            } catch {}
+          }
+          if (!allowed) throw new Error('A staging publishable or legacy anon key is required. Never use service_role or secret keys.');
+          NODE
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo '::warning::No npm lockfile checked in; dependency resolution is not reproducible yet.'
+            npm install --no-audit --no-fund
+          fi
+      - name: Type check
+        run: npm run lint
+      - name: Test
+        run: npm test
+      - name: Build staging site
+        run: npm run build -- --base=/OAK-OPS-/
+      - name: Verify static output
+        run: |
+          test -f dist/index.html
+          grep -q '/OAK-OPS-/assets/' dist/index.html
+          rm -f dist/oaktown-ops-v2-source.zip
+          touch dist/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
