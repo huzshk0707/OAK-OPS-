@@ -33,7 +33,7 @@ const MODULE_LABELS: Record<OpsModuleId, string> = {
   leasing: 'Listings & Leads',
   portfolio: 'Portfolio',
   'secure-vault': 'Secure Vault',
-  roadmap: 'Roadmap & Knowledge',
+  roadmap: 'Parity & Roadmap',
 };
 
 export function TopBar({

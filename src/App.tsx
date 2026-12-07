@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { X } from 'lucide-react';
+import { ShieldCheck, X } from 'lucide-react';
+import { BackendModeModal } from './components/BackendModeModal';
 import { BootStage } from './components/BootStage';
 import { CommandPalette } from './components/CommandPalette';
 import { DebriefStage } from './components/DebriefStage';
@@ -10,6 +11,7 @@ import { LinkedModuleShell } from './components/LinkedModuleShell';
 import { ParkItModal } from './components/ParkItModal';
 import { RoadmapView } from './components/RoadmapView';
 import { ScanStage } from './components/ScanStage';
+import { StagingGateView } from './components/StagingGateView';
 import { TopBar } from './components/TopBar';
 import {
   buildSodApprovalProof,
@@ -22,15 +24,23 @@ import {
   resumePausedTask,
   sortFocusQueue,
 } from './domain/opsEngine';
+import { validateOperatingModeTransition } from './domain/v1Parity';
 import { createInitialSyntheticDemoState, DEMO_INTERRUPTIONS } from './services/demoData';
 import {
   clearPersistedDeckState,
   loadPersistedDeckState,
   savePersistedDeckState,
 } from './services/persistence';
+import {
+  StagingBackendError,
+  stagingSupabaseClient,
+  type StagingReadOnlySnapshot,
+} from './services/supabaseClient';
 import type {
+  BackendConnectionState,
   CommandDeckState,
   LinkedToolModule,
+  OperatingMode,
   OpsModuleId,
   OpsTask,
   ShiftStage,
@@ -61,6 +71,22 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [parkItOpen, setParkItOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [backendModalOpen, setBackendModalOpen] = useState(false);
+  const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
+
+  const stagingConfig = useMemo(() => stagingSupabaseClient.getConfig(), []);
+  const [operatingMode, setOperatingMode] = useState<OperatingMode>('synthetic_demo');
+  const [stagingSnapshot, setStagingSnapshot] = useState<StagingReadOnlySnapshot | null>(null);
+  const [backendState, setBackendState] = useState<BackendConnectionState>(() => ({
+    mode: 'synthetic_demo',
+    status: 'demo',
+    endpointHost: stagingConfig.endpointHost,
+    session: null,
+    errorCode: null,
+    errorMessage: null,
+    lastSyncedAt: null,
+    recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+  }));
 
   // Live 1-second clock + timer tick
   useEffect(() => {
@@ -91,6 +117,7 @@ export default function App() {
         setPaletteOpen(false);
         setParkItOpen(false);
         setMobileNavOpen(false);
+        setBackendModalOpen(false);
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
@@ -108,10 +135,37 @@ export default function App() {
   const clocks = useMemo(() => formatDualClocks(new Date(nowMs)), [nowMs]);
   const easternDay = clocks.eastern.isoDate;
 
-  const activeTask = useMemo(
-    () => state.tasks.find((t) => t.id === state.activeTaskId && isTaskActive(t) && !hasRecordedDependency(t)) ?? null,
-    [state.tasks, state.activeTaskId],
+  const isStagingMode = operatingMode === 'staging_readonly';
+  const isStagingConnected = isStagingMode && backendState.status === 'connected_readonly' && Boolean(stagingSnapshot);
+  const showStagingGate = isStagingMode && !isStagingConnected;
+
+  // Data source boundary: NEVER fall back to fictional demo tasks while in Staging mode.
+  const effectiveTasks = useMemo(
+    () => (isStagingMode ? (stagingSnapshot?.tasks ?? []) : state.tasks),
+    [isStagingMode, stagingSnapshot, state.tasks],
   );
+  const effectiveRenewals = useMemo(
+    () => (isStagingMode ? (stagingSnapshot?.renewals ?? []) : state.renewals),
+    [isStagingMode, stagingSnapshot, state.renewals],
+  );
+  const effectiveActivities = useMemo(
+    () => (isStagingMode ? (stagingSnapshot?.activities ?? []) : state.activities),
+    [isStagingMode, stagingSnapshot, state.activities],
+  );
+  const effectiveIntakeProposals = useMemo(
+    () => (isStagingMode ? [] : state.intakeProposals),
+    [isStagingMode, state.intakeProposals],
+  );
+  const effectiveSodApproval = isStagingMode ? (stagingSnapshot?.sodApproval ?? null) : state.sodApproval;
+
+  const activeTask = useMemo(() => {
+    const found = effectiveTasks.find((t) => t.id === state.activeTaskId && isTaskActive(t) && !hasRecordedDependency(t));
+    if (found) return found;
+    if (isStagingConnected) {
+      return sortFocusQueue(effectiveTasks, easternDay)[0] ?? null;
+    }
+    return null;
+  }, [effectiveTasks, state.activeTaskId, isStagingConnected, easternDay]);
 
   const effectiveElapsedSeconds = useMemo(() => {
     if (!activeTask) return 0;
@@ -124,13 +178,14 @@ export default function App() {
   }, [activeTask, state.timerRunning, state.timerStartedAtMs, nowMs]);
 
   const orderedFocusQueue = useMemo(() => {
-    const activeActionable = sortFocusQueue(state.tasks, easternDay);
+    const activeActionable = sortFocusQueue(effectiveTasks, easternDay);
+    if (isStagingMode) return activeActionable;
     const prioritized = state.approvedQueueIds
       .map((id) => activeActionable.find((t) => t.id === id))
       .filter((t): t is OpsTask => Boolean(t));
     const remainder = activeActionable.filter((t) => !state.approvedQueueIds.includes(t.id));
     return [...prioritized, ...remainder];
-  }, [state.tasks, state.approvedQueueIds, easternDay]);
+  }, [effectiveTasks, isStagingMode, state.approvedQueueIds, easternDay]);
 
   const nextTwoTasks = useMemo(
     () => orderedFocusQueue.filter((t) => t.id !== activeTask?.id).slice(0, 2),
@@ -139,22 +194,22 @@ export default function App() {
 
   const pausedEntries = useMemo(
     () =>
-      state.pausedStack
+      (isStagingMode ? [] : state.pausedStack)
         .map((entry) => {
-          const task = state.tasks.find((t) => t.id === entry.taskId);
+          const task = effectiveTasks.find((t) => t.id === entry.taskId);
           return task ? { entry, task } : null;
         })
         .filter((item): item is { entry: (typeof state.pausedStack)[number]; task: OpsTask } => Boolean(item)),
-    [state.pausedStack, state.tasks],
+    [isStagingMode, state.pausedStack, effectiveTasks],
   );
 
   const metrics = useMemo(() => {
-    const active = state.tasks.filter((t) => isTaskActive(t));
+    const active = effectiveTasks.filter((t) => isTaskActive(t));
     const urgentCount = active.filter((t) => !hasRecordedDependency(t) && (t.priorityLevel === 1 || (t.dueDate && t.dueDate <= easternDay))).length;
     const waitingLeslieCount = active.filter((t) => t.waitingOn === 'Leslie').length;
     const waitingGarryCount = active.filter((t) => t.waitingOn === 'Garry').length;
-    const pendingIntakeCount = state.intakeProposals.filter((p) => p.status === 'pending_review').length;
-    const completedTonightCount = state.tasks.filter(
+    const pendingIntakeCount = effectiveIntakeProposals.filter((p) => p.status === 'pending_review').length;
+    const completedTonightCount = effectiveTasks.filter(
       (t) => t.status === 'completed' && t.eodCompletion?.completedBy === 'Huzy' && t.eodCompletion.workDate === easternDay,
     ).length;
     const openParkedCount = state.parkedItems.filter((p) => !p.resolved).length;
@@ -166,7 +221,167 @@ export default function App() {
       completedTonightCount,
       openParkedCount,
     };
-  }, [state.tasks, state.intakeProposals, state.parkedItems, easternDay]);
+  }, [effectiveTasks, effectiveIntakeProposals, state.parkedItems, easternDay]);
+
+  // --- Operating Mode & Staging Read-Only Handlers ---
+
+  const guardStagingWrite = (actionLabel: string): boolean => {
+    if (!isStagingMode) return false;
+    setReadOnlyNotice(
+      `Read-only protection: "${actionLabel}" is disabled while viewing Staging Supabase in Phase 1.5 (zero database writes).`,
+    );
+    return true;
+  };
+
+  const handleSelectOperatingMode = (requested: OperatingMode) => {
+    setReadOnlyNotice(null);
+    const check = validateOperatingModeTransition(requested);
+    if (!check.allowed) {
+      setBackendState((prev) => ({
+        ...prev,
+        errorCode: 'live_disabled',
+        errorMessage: check.reason ?? 'Live Operations is disabled in Phase 1.5.',
+      }));
+      return;
+    }
+
+    setOperatingMode(requested);
+    if (requested === 'synthetic_demo') {
+      setBackendState((prev) => ({
+        ...prev,
+        mode: 'synthetic_demo',
+        status: 'demo',
+        errorCode: null,
+        errorMessage: null,
+      }));
+      return;
+    }
+
+    // Staging / Test Backend (Read-Only): never display demo tasks; require config + staff auth
+    const existingSession = stagingSupabaseClient.getSession();
+    if (!stagingConfig.configured) {
+      setStagingSnapshot(null);
+      setBackendState({
+        mode: 'staging_readonly',
+        status: 'unconfigured',
+        endpointHost: null,
+        session: null,
+        errorCode: stagingConfig.validationError ? 'invalid_url' : 'unconfigured',
+        errorMessage:
+          stagingConfig.validationError ??
+          'Staging Supabase variables (VITE_SUPABASE_STAGING_URL and VITE_SUPABASE_STAGING_ANON_KEY) are not configured. No fictional fallback data is loaded.',
+        lastSyncedAt: null,
+        recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+      });
+    } else if (existingSession && stagingSnapshot) {
+      setBackendState((prev) => ({
+        ...prev,
+        mode: 'staging_readonly',
+        status: 'connected_readonly',
+        session: existingSession,
+        errorCode: null,
+        errorMessage: null,
+      }));
+    } else {
+      setStagingSnapshot(null);
+      setBackendState({
+        mode: 'staging_readonly',
+        status: 'unauthenticated',
+        endpointHost: stagingConfig.endpointHost,
+        session: existingSession,
+        errorCode: null,
+        errorMessage: null,
+        lastSyncedAt: null,
+        recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+      });
+    }
+  };
+
+  const loadStagingSnapshot = async () => {
+    setBackendState((prev) => ({
+      ...prev,
+      mode: 'staging_readonly',
+      status: 'connecting',
+      errorCode: null,
+      errorMessage: null,
+    }));
+    try {
+      const snap = await stagingSupabaseClient.fetchReadOnlySnapshot(easternDay);
+      setStagingSnapshot(snap);
+      setBackendState({
+        mode: 'staging_readonly',
+        status: 'connected_readonly',
+        endpointHost: stagingConfig.endpointHost,
+        session: stagingSupabaseClient.getSession(),
+        errorCode: null,
+        errorMessage: null,
+        lastSyncedAt: snap.fetchedAt,
+        recordCounts: {
+          tasks: snap.tasks.length,
+          properties: snap.properties.length,
+          units: snap.units.length,
+          renewals: snap.renewals.length,
+          events: snap.auditEvents.length,
+          sodApprovals: snap.sodApproval ? 1 : 0,
+        },
+      });
+    } catch (err) {
+      setStagingSnapshot(null);
+      const isTyped = err instanceof StagingBackendError;
+      setBackendState((prev) => ({
+        ...prev,
+        mode: 'staging_readonly',
+        status: 'error',
+        session: stagingSupabaseClient.getSession(),
+        errorCode: isTyped ? err.code : 'network_error',
+        errorMessage: err instanceof Error ? err.message : 'Failed to load Staging read-only snapshot.',
+        recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+      }));
+    }
+  };
+
+  const handleSignInStaging = async (email: string, password: string) => {
+    setOperatingMode('staging_readonly');
+    setBackendState((prev) => ({
+      ...prev,
+      mode: 'staging_readonly',
+      status: 'connecting',
+      errorCode: null,
+      errorMessage: null,
+    }));
+    try {
+      await stagingSupabaseClient.signInStaff(email, password);
+      await loadStagingSnapshot();
+    } catch (err) {
+      setStagingSnapshot(null);
+      const isTyped = err instanceof StagingBackendError;
+      setBackendState({
+        mode: 'staging_readonly',
+        status: 'error',
+        endpointHost: stagingConfig.endpointHost,
+        session: null,
+        errorCode: isTyped ? err.code : 'network_error',
+        errorMessage: err instanceof Error ? err.message : 'Staging staff sign-in failed.',
+        lastSyncedAt: null,
+        recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+      });
+    }
+  };
+
+  const handleSignOutStaging = async () => {
+    await stagingSupabaseClient.signOutStaff();
+    setStagingSnapshot(null);
+    setBackendState({
+      mode: operatingMode,
+      status: operatingMode === 'staging_readonly' ? 'unauthenticated' : 'demo',
+      endpointHost: stagingConfig.endpointHost,
+      session: null,
+      errorCode: null,
+      errorMessage: null,
+      lastSyncedAt: null,
+      recordCounts: { tasks: 0, properties: 0, units: 0, renewals: 0, events: 0, sodApprovals: 0 },
+    });
+  };
 
   // --- Handlers ---
 
@@ -417,6 +632,7 @@ export default function App() {
   };
 
   const handleCompleteTask = (summary: string) => {
+    if (guardStagingWrite('Mark Done')) return;
     const atMs = Date.now();
     const atIso = new Date(atMs).toISOString();
     setState((prev) => {
@@ -489,6 +705,7 @@ export default function App() {
   };
 
   const handleSetWaitingOn = (party: WaitingParty, reason: string) => {
+    if (guardStagingWrite(`Mark Waiting on ${party}`)) return;
     const atMs = Date.now();
     const atIso = new Date(atMs).toISOString();
     setState((prev) => {
@@ -525,6 +742,7 @@ export default function App() {
   };
 
   const handleDeferTask = () => {
+    if (guardStagingWrite('Defer Task')) return;
     const atMs = Date.now();
     const atIso = new Date(atMs).toISOString();
     setState((prev) => {
@@ -680,6 +898,7 @@ export default function App() {
   };
 
   const handleApproveSodAndFocus = () => {
+    if (guardStagingWrite('Approve SOD')) return;
     setState((prev) => {
       const reviewedCount = prev.intakeProposals.filter((p) => p.status !== 'pending_review').length;
       const proof = buildSodApprovalProof({
@@ -769,9 +988,12 @@ export default function App() {
           pausedCount={pausedEntries.length}
           parkedCount={metrics.openParkedCount}
           pendingIntakeCount={metrics.pendingIntakeCount}
+          operatingMode={operatingMode}
+          backendState={backendState}
           onSelectStage={handleSelectStage}
           onSelectFullList={() => handleSelectWorkspaceMode('full-list')}
           onSelectModule={handleSelectModule}
+          onOpenBackendModal={() => setBackendModalOpen(true)}
           onResetDemo={handleResetDemo}
         />
       </div>
@@ -791,9 +1013,15 @@ export default function App() {
               pausedCount={pausedEntries.length}
               parkedCount={metrics.openParkedCount}
               pendingIntakeCount={metrics.pendingIntakeCount}
+              operatingMode={operatingMode}
+              backendState={backendState}
               onSelectStage={handleSelectStage}
               onSelectFullList={() => handleSelectWorkspaceMode('full-list')}
               onSelectModule={handleSelectModule}
+              onOpenBackendModal={() => {
+                setMobileNavOpen(false);
+                setBackendModalOpen(true);
+              }}
               onResetDemo={handleResetDemo}
             />
             <button
@@ -826,29 +1054,96 @@ export default function App() {
           onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
         />
 
+        {/* Subtle Staging Read-Only Strip & Write-Guard Feedback */}
+        {isStagingConnected && backendState.session && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 bg-emerald-500/8 px-6 py-2 text-xs text-emerald-200">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Staging Read-Only</strong> · {backendState.session.email} ({backendState.session.staffRole}) ·{' '}
+                {backendState.recordCounts.tasks} tasks · {backendState.recordCounts.properties} properties ·{' '}
+                {backendState.recordCounts.units} units · {backendState.recordCounts.renewals} renewals
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBackendModalOpen(true)}
+              className="font-medium text-emerald-300 hover:underline whitespace-nowrap"
+            >
+              Manage connection
+            </button>
+          </div>
+        )}
+
+        {readOnlyNotice && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-200"
+          >
+            <span>{readOnlyNotice}</span>
+            <button
+              type="button"
+              onClick={() => setReadOnlyNotice(null)}
+              className="text-amber-300 hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <main className="hud-ambient-grid flex-1 overflow-x-hidden overflow-y-auto">
           {state.activeModule === 'roadmap' ? (
-            <RoadmapView />
+            <RoadmapView
+              operatingMode={operatingMode}
+              backendState={backendState}
+              onOpenBackendModal={() => setBackendModalOpen(true)}
+            />
+          ) : showStagingGate ? (
+            <StagingGateView
+              backendState={backendState}
+              stagingConfig={stagingConfig}
+              onSignInStaging={handleSignInStaging}
+              onRetrySnapshot={loadStagingSnapshot}
+              onSwitchToDemo={() => handleSelectOperatingMode('synthetic_demo')}
+              onOpenParityAudit={() => handleSelectModule('roadmap')}
+            />
           ) : state.activeModule !== 'command-deck' ? (
             <LinkedModuleShell
               moduleId={state.activeModule as LinkedToolModule}
               boundTask={activeTask}
               onReturnToFocus={() => handleSelectStage('focus')}
-              onRecordModuleProgress={handleRecordModuleProgress}
+              onRecordModuleProgress={(note) => {
+                if (guardStagingWrite('Record Module Checkpoint')) return;
+                handleRecordModuleProgress(note);
+              }}
             />
           ) : state.workspaceMode === 'full-list' ? (
             <FullListView
-              tasks={state.tasks}
+              tasks={effectiveTasks}
               approvedQueueIds={state.approvedQueueIds}
-              activeTaskId={state.activeTaskId}
-              onFocusTask={(id) => handleSwitchToTask(id, 'Focused from Full List')}
-              onBulkAddToQueue={(ids) =>
+              activeTaskId={activeTask?.id ?? null}
+              onFocusTask={(id) => {
+                if (isStagingMode) {
+                  setState((prev) => ({
+                    ...prev,
+                    activeTaskId: id,
+                    activeModule: 'command-deck',
+                    workspaceMode: 'deck',
+                    stage: 'focus',
+                  }));
+                  return;
+                }
+                handleSwitchToTask(id, 'Focused from Full List');
+              }}
+              onBulkAddToQueue={(ids) => {
+                if (guardStagingWrite('Bulk Queue Update')) return;
                 setState((prev) => ({
                   ...prev,
                   approvedQueueIds: Array.from(new Set([...ids, ...prev.approvedQueueIds])),
-                }))
-              }
-              onBulkSetWaiting={(ids, party) =>
+                }));
+              }}
+              onBulkSetWaiting={(ids, party) => {
+                if (guardStagingWrite(`Bulk Waiting on ${party}`)) return;
                 setState((prev) => ({
                   ...prev,
                   tasks: prev.tasks.map((t) =>
@@ -862,16 +1157,17 @@ export default function App() {
                         }
                       : t,
                   ),
-                }))
-              }
-              onBulkDefer={(ids) =>
+                }));
+              }}
+              onBulkDefer={(ids) => {
+                if (guardStagingWrite('Bulk Defer')) return;
                 setState((prev) => ({
                   ...prev,
                   tasks: prev.tasks.map((t) =>
                     ids.includes(t.id) ? { ...t, status: 'deferred' } : t,
                   ),
-                }))
-              }
+                }));
+              }}
               onReturnToDeck={() => handleSelectWorkspaceMode('deck')}
             />
           ) : state.stage === 'boot' ? (
@@ -880,7 +1176,7 @@ export default function App() {
               urgentCount={metrics.urgentCount}
               waitingLeslieCount={metrics.waitingLeslieCount}
               waitingGarryCount={metrics.waitingGarryCount}
-              renewalDueCount={state.renewals.length}
+              renewalDueCount={effectiveRenewals.length}
               pendingIntakeCount={metrics.pendingIntakeCount}
               completedTonightCount={metrics.completedTonightCount}
               parkedCount={metrics.openParkedCount}
@@ -894,24 +1190,44 @@ export default function App() {
           ) : state.stage === 'scan' ? (
             <ScanStage
               easternDay={easternDay}
-              tasks={state.tasks}
+              tasks={effectiveTasks}
               approvedQueueIds={state.approvedQueueIds}
-              intakeProposals={state.intakeProposals}
-              renewals={state.renewals}
-              sodApproval={state.sodApproval}
-              onApproveIntake={handleApproveIntake}
+              intakeProposals={effectiveIntakeProposals}
+              renewals={effectiveRenewals}
+              sodApproval={effectiveSodApproval}
+              onApproveIntake={(id, mode) => {
+                if (guardStagingWrite('Approve Intake')) return;
+                handleApproveIntake(id, mode);
+              }}
               onParkIntake={handleParkIntake}
-              onDismissIntake={handleDismissIntake}
-              onToggleQueueMembership={(taskId) =>
+              onDismissIntake={(id) => {
+                if (guardStagingWrite('Dismiss Intake')) return;
+                handleDismissIntake(id);
+              }}
+              onToggleQueueMembership={(taskId) => {
+                if (guardStagingWrite('Modify SOD Queue')) return;
                 setState((prev) => ({
                   ...prev,
                   approvedQueueIds: prev.approvedQueueIds.includes(taskId)
                     ? prev.approvedQueueIds.filter((id) => id !== taskId)
                     : [taskId, ...prev.approvedQueueIds],
-                }))
-              }
-              onJumpToFocusTask={(id) => handleSwitchToTask(id, 'Focused directly from Scan')}
-              onResolveWaiting={(taskId) =>
+                }));
+              }}
+              onJumpToFocusTask={(id) => {
+                if (isStagingMode) {
+                  setState((prev) => ({
+                    ...prev,
+                    activeTaskId: id,
+                    activeModule: 'command-deck',
+                    workspaceMode: 'deck',
+                    stage: 'focus',
+                  }));
+                  return;
+                }
+                handleSwitchToTask(id, 'Focused directly from Scan');
+              }}
+              onResolveWaiting={(taskId) => {
+                if (guardStagingWrite('Clear Waiting Status')) return;
                 setState((prev) => ({
                   ...prev,
                   tasks: prev.tasks.map((t) =>
@@ -922,8 +1238,8 @@ export default function App() {
                   approvedQueueIds: prev.approvedQueueIds.includes(taskId)
                     ? prev.approvedQueueIds
                     : [taskId, ...prev.approvedQueueIds],
-                }))
-              }
+                }));
+              }}
               onOpenModuleForTask={(mod, taskId) => {
                 setState((prev) => ({
                   ...prev,
@@ -941,11 +1257,11 @@ export default function App() {
               timerRunning={state.timerRunning}
               focusBlockMinutes={state.focusBlockMinutes}
               pausedEntries={pausedEntries}
-              pendingInterruption={state.pendingInterruption}
+              pendingInterruption={isStagingMode ? null : state.pendingInterruption}
               nextTwoTasks={nextTwoTasks}
               completedTonightCount={metrics.completedTonightCount}
               shiftStreak={state.shiftStreak}
-              undoSnapshot={state.undoSnapshot}
+              undoSnapshot={isStagingMode ? null : state.undoSnapshot}
               onToggleTimer={handleToggleTimer}
               onChangeFocusBlock={(mins) => setState((prev) => ({ ...prev, focusBlockMinutes: mins }))}
               onCompleteTask={handleCompleteTask}
@@ -953,7 +1269,13 @@ export default function App() {
               onDeferTask={handleDeferTask}
               onParkCurrent={() => setParkItOpen(true)}
               onNextTask={handleNextTask}
-              onSwitchToTask={(id) => handleSwitchToTask(id, 'Paused to handle upcoming task')}
+              onSwitchToTask={(id) => {
+                if (isStagingMode) {
+                  setState((prev) => ({ ...prev, activeTaskId: id }));
+                  return;
+                }
+                handleSwitchToTask(id, 'Paused to handle upcoming task');
+              }}
               onPauseAndSwitchInterruption={handlePauseAndSwitchInterruption}
               onQueueInterruption={handleQueueInterruption}
               onParkInterruption={handleParkInterruption}
@@ -965,8 +1287,8 @@ export default function App() {
           ) : (
             <DebriefStage
               easternDay={easternDay}
-              tasks={state.tasks}
-              activities={state.activities}
+              tasks={effectiveTasks}
+              activities={effectiveActivities}
               parkedItems={state.parkedItems}
               tomorrowPriorities={state.tomorrowPriorities}
               onAddTomorrowPriority={(text) =>
@@ -987,13 +1309,25 @@ export default function App() {
       {/* Global Overlays */}
       <CommandPalette
         open={paletteOpen}
-        tasks={state.tasks}
+        tasks={effectiveTasks}
         activeTaskCode={activeTask?.code ?? null}
         onClose={() => setPaletteOpen(false)}
         onSelectStage={handleSelectStage}
         onSelectFullList={() => handleSelectWorkspaceMode('full-list')}
         onSelectModule={handleSelectModule}
-        onFocusTask={(id) => handleSwitchToTask(id, 'Focused via Command Palette')}
+        onFocusTask={(id) => {
+          if (isStagingMode) {
+            setState((prev) => ({
+              ...prev,
+              activeTaskId: id,
+              activeModule: 'command-deck',
+              workspaceMode: 'deck',
+              stage: 'focus',
+            }));
+            return;
+          }
+          handleSwitchToTask(id, 'Focused via Command Palette');
+        }}
         onOpenParkIt={() => setParkItOpen(true)}
         onSimulateInterruption={handleSimulateInterruption}
       />
@@ -1005,6 +1339,18 @@ export default function App() {
         onClose={() => setParkItOpen(false)}
         onAddParked={handleAddParked}
         onToggleResolved={handleToggleResolveParked}
+      />
+
+      <BackendModeModal
+        open={backendModalOpen}
+        operatingMode={operatingMode}
+        backendState={backendState}
+        stagingConfig={stagingConfig}
+        onClose={() => setBackendModalOpen(false)}
+        onSelectMode={handleSelectOperatingMode}
+        onSignInStaging={handleSignInStaging}
+        onRefreshStaging={loadStagingSnapshot}
+        onSignOutStaging={handleSignOutStaging}
       />
     </div>
   );

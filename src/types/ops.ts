@@ -20,6 +20,93 @@ export type WaitingParty = 'Leslie' | 'Garry' | 'Tenant' | 'Vendor';
 
 export type LinkedToolModule = 'notices' | 'renewals' | 'new-lease' | 'leasing' | 'portfolio' | 'secure-vault';
 
+export type OperatingMode = 'synthetic_demo' | 'staging_readonly' | 'live_operations';
+
+export type StaffRole = 'admin' | 'editor' | 'viewer';
+
+export interface BackendAuthSession {
+  userId: string;
+  email: string;
+  staffRole: StaffRole;
+  isActive: boolean;
+  verifiedAt: string;
+  mode: 'staging_readonly';
+}
+
+export type BackendConnectionStatus =
+  | 'demo'
+  | 'unconfigured'
+  | 'unauthenticated'
+  | 'connecting'
+  | 'connected_readonly'
+  | 'error';
+
+export interface BackendRecordCounts {
+  tasks: number;
+  properties: number;
+  units: number;
+  renewals: number;
+  events: number;
+  sodApprovals: number;
+}
+
+export interface BackendConnectionState {
+  mode: OperatingMode;
+  status: BackendConnectionStatus;
+  endpointHost: string | null;
+  session: BackendAuthSession | null;
+  errorCode:
+    | null
+    | 'unconfigured'
+    | 'invalid_url'
+    | 'invalid_credentials'
+    | 'inactive_staff'
+    | 'network_error'
+    | 'rls_denied'
+    | 'schema_error'
+    | 'live_disabled'
+    | 'write_blocked_readonly';
+  errorMessage: string | null;
+  lastSyncedAt: string | null;
+  recordCounts: BackendRecordCounts;
+}
+
+export interface PropertyRecord {
+  id: string;
+  portfolioId: string | null;
+  streetAddress: string;
+  unit: string | null;
+  city: string | null;
+  state: string | null;
+  postalCode: string | null;
+  landlordEntity: string | null;
+  portfolioState: string | null;
+  updatedAt: string | null;
+}
+
+export interface UnitRecord {
+  id: string;
+  propertyId: string;
+  unitCode: string | null;
+  unitLabel: string | null;
+  unitClass: string | null;
+  occupancyStatus: string | null;
+  managedBy: string | null;
+  verificationStatus: string | null;
+}
+
+export interface AuditEventRecord {
+  id: string;
+  entityType: string;
+  entityId: string | null;
+  eventType: string;
+  actorId: string | null;
+  performer: string | null;
+  occurredAt: string;
+  summary: string | null;
+  receiptId: string | null;
+}
+
 export interface ExternalLinkRef {
   label: string;
   system: 'REI Hub' | 'TurboTenant' | 'Secure Vault';
@@ -43,12 +130,25 @@ export interface OpsTask {
   waitingOn: WaitingParty | null;
   waitingSinceHours: number | null;
   blockedReason: string | null;
-  updatedAt: string; // ISO timestamp for optimistic concurrency (expected_updated_at)
+  updatedAt: string; // ISO timestamp (microsecond precision preserved for expected_updated_at)
   elapsedSeconds: number;
   externalLinks: ExternalLinkRef[];
   sourceNote: string;
   sopId: string;
   archived?: boolean;
+  // Preserved V1 backend relational IDs & audit metadata
+  propertyId?: string | null;
+  unitId?: string | null;
+  leaseId?: string | null;
+  renewalCaseId?: string | null;
+  rawStatus?: string | null;
+  rawPriority?: string | null;
+  assignedLabel?: string | null;
+  dueAt?: string | null;
+  followUpDate?: string | null;
+  taskReceiptId?: string | null;
+  auditEventCount?: number;
+  dataSource?: 'synthetic_demo' | 'staging_supabase';
   eodCompletion?: {
     completedBy: string;
     workDate: string; // YYYY-MM-DD Eastern
